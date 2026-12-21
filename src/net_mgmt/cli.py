@@ -21,7 +21,13 @@ def cli():
 @cli.command()
 @click.option("--path", envvar="NET_MGMT_PATH", default="networks", help="Path to networks directory")
 @click.option("--format", is_flag=True, default=False, help="Format all database files if validation succeeds")
-def validate(path, format):
+@click.option(
+    "--compact",
+    is_flag=True,
+    default=False,
+    help="Compact contiguous identical range allocations if validation succeeds",
+)
+def validate(path, format, compact):
     """Validate all networks"""
     set_db_path(path)
     try:
@@ -30,6 +36,9 @@ def validate(path, format):
     except ValueError as e:
         click.echo(f"Validation Error: {e}")
         exit(1)
+
+    if compact:
+        run_compact(path, networks=networks)
 
     if format:
         run_format(path)
@@ -1503,9 +1512,86 @@ def run_format(path):
     click.echo(f"Format complete. Formatted: {formatted_count} file(s), Skipped: {skipped_count} file(s).")
 
 
+def run_compact(
+    path: str,
+    network_name: Optional[str] = None,
+    dry_run: bool = False,
+    networks: Optional[builtins.list] = None,
+):
+    """Compact contiguous identical range allocations across target networks."""
+    set_db_path(path)
+    if networks is None:
+        networks = get_database(force_reload=True)
+
+    target_networks = []
+    if network_name:
+        net = next((n for n in networks if n.name == network_name), None)
+        if not net:
+            click.echo(f"Error: Network '{network_name}' not found.")
+            exit(1)
+        target_networks.append(net)
+    else:
+        target_networks = builtins.list(networks)
+
+    total_removed = 0
+    affected_networks = 0
+    prefix = "[DRY-RUN] " if dry_run else ""
+    verb = "would compact" if dry_run else "compacted"
+
+    for net in target_networks:
+        merges = net.compact_allocations(dry_run=dry_run, save=not dry_run)
+        if not merges:
+            continue
+        removed = sum(m["removed_count"] for m in merges)
+        total_removed += removed
+        affected_networks += 1
+        click.echo(f"{prefix}Network '{net.name}': {verb} {removed} allocation(s) across {len(merges)} group(s):")
+        for m in merges:
+            sources = " + ".join(m["merged_from"])
+            click.echo(f"  - {sources} -> {m['merged_into']} ({m['comment']})")
+
+    if dry_run:
+        click.echo(
+            f"Dry run complete. Would compact {total_removed} allocation(s) across {affected_networks} network(s)."
+        )
+    else:
+        click.echo(f"Compact complete. Compacted {total_removed} allocation(s) across {affected_networks} network(s).")
+
+
+@cli.command("compact")
+@click.option(
+    "--network",
+    "-n",
+    default=None,
+    help="Name of specific network to compact (compacts all networks if omitted)",
+)
+@click.option("--dry-run", is_flag=True, default=False, help="Preview compactable allocations without modifying files")
+@click.option("--path", envvar="NET_MGMT_PATH", default="networks", help="Path to networks directory")
+def compact_cmd(network, dry_run, path):
+    """Compact contiguous identical range allocations across networks"""
+    if not os.path.exists(path):
+        click.echo(f"Error: Database path '{path}' does not exist.")
+        exit(1)
+
+    set_db_path(path)
+    try:
+        networks = get_database(force_reload=True)
+    except ValueError as e:
+        click.echo(f"Compact Error: Cannot compact because database contains validation errors: {e}")
+        exit(1)
+
+    run_compact(path, network_name=network, dry_run=dry_run, networks=networks)
+
+
 @cli.command("format")
 @click.option("--path", envvar="NET_MGMT_PATH", default="networks", help="Path to networks directory")
-def format_cmd(path):
+@click.option(
+    "--compact",
+    is_flag=True,
+    default=False,
+    help="Compact contiguous identical range allocations before formatting",
+)
+def format_cmd(path, compact):
     """Format and order all keys, reservations, and allocations in database files"""
     if not os.path.exists(path):
         click.echo(f"Error: Database path '{path}' does not exist.")
@@ -1514,10 +1600,13 @@ def format_cmd(path):
     # Safety Check: First ensure the database fully validates!
     set_db_path(path)
     try:
-        get_database(force_reload=True)
+        networks = get_database(force_reload=True)
     except ValueError as e:
         click.echo(f"Format Error: Cannot format because database contains validation errors: {e}")
         exit(1)
+
+    if compact:
+        run_compact(path, networks=networks)
 
     # If it validates, proceed with formatting!
     run_format(path)

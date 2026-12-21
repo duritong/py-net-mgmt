@@ -82,10 +82,12 @@ Lists unique, sorted VLAN IDs matching any combination of Datacenter, Zone, Brid
 net-mgmt get-vlans --environment production --datacenter DC_Frankfurt --zone Trusted
 ```
 
-### Validate Networks
-Checks for overlaps across globally routable networks, within the same context, and enforces strict relational integrity (ForeignKey and VLAN validations).
+### Validate & Compact Networks
+Checks for overlaps across globally routable networks, within the same context, and enforces strict relational integrity (ForeignKey and VLAN validations). Contiguous range allocations sharing the same comment can also be previewed or compacted:
 ```bash
 net-mgmt validate
+net-mgmt compact --dry-run
+net-mgmt validate --format --compact
 ```
 
 ### Generate Pluggable Markdown Documentation

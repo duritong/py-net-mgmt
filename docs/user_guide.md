@@ -223,6 +223,30 @@ net-mgmt edit bridge-domain BD_Prod
 
 ---
 
+### Command: `compact`
+Compacts contiguous CIDR/range allocations that share the same `comment` within the same allocatable reservation into a single allocation entry, without changing any allocated IP addresses.
+- **Safe Feasibility Rules**:
+  - Only range/subnet (`cidr:`) allocations with identical `comment` values are merged; single-IP host allocations (`ip:` + `hostname:`) are never converted into ranges.
+  - Ranges must be strictly contiguous (`int(prev_end) + 1 == int(next_start)`) and reside within the same `allocatable: true` reservation so validation and per-reservation usage remain exact.
+  - If merged `cidr:` entries carry differing legacy `hostname` attributes, `hostname` is cleared on the merged range; identical `hostname` values are preserved.
+- **Options**:
+  - `--network`, `-n`: Restrict compaction to a single named network (compacts all networks when omitted).
+  - `--dry-run`: Preview all compactable range groups without modifying files on disk.
+  - `--path`: Override the path to the networks directory.
+
+```bash
+# Preview compactable ranges across all networks without modifying files
+net-mgmt compact --dry-run
+
+# Compact a single network
+net-mgmt compact --network backend_net
+
+# Compact all networks in the database
+net-mgmt compact
+```
+
+---
+
 ### Command: `format`
 Standardizes, orders, and formats all keys, reservations, and allocations across every YAML database file in your repository.
 - **Safety Validation Constraint**: To prevent formatting errors on an unstable or misconfigured repository, the format command **will only run if the entire database is 100% valid and passes all relational integrity/overlap checks.**
@@ -230,12 +254,16 @@ Standardizes, orders, and formats all keys, reservations, and allocations across
 - **Symmetrical IP Sorting**:
   - `reservations` are sorted mathematically based on their starting IP address (from the beginning of the subnet block to the end).
   - `allocations` are sorted mathematically by their starting IP address.
+- **Optional Compaction (`--compact`)**: When `--compact` is passed, contiguous identical range allocations are compacted before formatting (default `net-mgmt format` does not compact).
 - **Comment Preservation**: Built using `ruamel.yaml` in round-trip mode, fully preserving all line-level and inline/end-of-line comments.
 - **Strict Idempotency**: Automatically skips writing to disk if the file is already formatted, preventing unnecessary git edits or file modification times (`mtime`) cache invalidations.
 
 ```bash
 # Format and order all YAML files inside your networks database
 net-mgmt format
+
+# Compact contiguous same-name range allocations and format all files
+net-mgmt format --compact
 ```
 
 ---
@@ -269,6 +297,7 @@ The report engine looks for specific file names inside your templates directory 
 ### Command: `validate`
 Runs a comprehensive relational integrity, CIDR overlap, and metadata constraint check over the entire networks database repository.
 * `--format`: Automatically formats, standardizes, and orders all keys, reservations, and allocations across all database files **if and only if** the entire database successfully validates!
+* `--compact`: Compacts contiguous identical range allocations across networks **if and only if** the entire database successfully validates!
 
 ```bash
 # Validate your networks database
@@ -276,6 +305,9 @@ net-mgmt validate
 
 # Validate and automatically format/order all files upon successful validation
 net-mgmt validate --format
+
+# Validate, compact contiguous range allocations, and format all files
+net-mgmt validate --format --compact
 ```
 
 ---

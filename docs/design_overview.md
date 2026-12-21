@@ -202,3 +202,16 @@ For an IP address, the lookup engine computes its exact operational state:
   - **No Broadcast**: Skips broadcast reservation for IPv6 (per RFC 4291).
   - **Gateway Protection**: When `reserve_gateway: true`, reserves `first_ip + 1` (`sys-gateway`) across both families.
   - **Internal Allocation Blocks**: When `reserve_internal: true`, reserves `first_ip + 2` to `first_ip + reserve_internal_until`.
+
+---
+
+## 8. Range Allocation Growth & Compaction
+
+### 8.1. Interval-Based Range Growth (`find_or_allocate_range`)
+Range allocation computes exact free IP intervals via $O((N+M) \log(N+M))$ interval subtraction over allocatable reservations (avoiding per-address iteration on large IPv4 or IPv6 `/64` pools). When growing an existing `comment` allocation:
+1. **Bridge Gap Coalescing**: Fills contiguous free gaps (`<= needed`) between two existing ranges of the same `comment` in the same reservation, unifying them into a single `Allocation`.
+2. **Single-Range In-Place Extension**: Prefers extending a single existing range contiguously in-place when adjacent free capacity covers `needed` (upward `end + 1` first, then downward `start - 1`, then combined around the range).
+3. **Pocket Minimization**: Consumes partial adjacent free pockets around existing ranges in-place before opening new blocks from remaining free intervals.
+
+### 8.2. Allocation Compaction (`compact_allocations`)
+`Network.compact_allocations()` (exposed via `net-mgmt compact`, `net-mgmt format --compact`, and `net-mgmt validate --compact`) merges adjacent `cidr:` allocations sharing the same `comment` within the same `allocatable: true` reservation without altering the set of allocated IPs. Single-IP host allocations (`ip:` + `hostname:`) and allocations separated by reservation boundaries are never merged.

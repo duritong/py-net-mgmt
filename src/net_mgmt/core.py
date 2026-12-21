@@ -1,6 +1,60 @@
 import ipaddress
 from dataclasses import dataclass, field
-from typing import Generator, List, Optional, Union
+from typing import Generator, List, Optional, Sequence, Tuple, Union
+
+
+def _merge_int_intervals(intervals: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """Sort and coalesce overlapping or adjacent inclusive integer intervals."""
+    if not intervals:
+        return []
+    sorted_iv = sorted(intervals, key=lambda x: (x[0], x[1]))
+    merged: List[Tuple[int, int]] = [sorted_iv[0]]
+    for s, e in sorted_iv[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e + 1:
+            if e > prev_e:
+                merged[-1] = (prev_s, e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _subtract_int_intervals(
+    base_intervals: Sequence[Tuple[int, int]],
+    excluded_intervals: Sequence[Tuple[int, int]],
+) -> List[Tuple[int, int]]:
+    """Subtract excluded inclusive integer intervals from base intervals in O((N+M) log(N+M))."""
+    base = _merge_int_intervals(base_intervals)
+    if not base:
+        return []
+    excluded = _merge_int_intervals(excluded_intervals)
+    if not excluded:
+        return base
+
+    result: List[Tuple[int, int]] = []
+    ex_idx = 0
+    ex_len = len(excluded)
+
+    for bs, be in base:
+        while ex_idx < ex_len and excluded[ex_idx][1] < bs:
+            ex_idx += 1
+
+        cur = bs
+        scan_idx = ex_idx
+        while scan_idx < ex_len and excluded[scan_idx][0] <= be:
+            es, ee = excluded[scan_idx]
+            if es > cur:
+                result.append((cur, es - 1))
+            if ee + 1 > cur:
+                cur = ee + 1
+            if cur > be:
+                break
+            scan_idx += 1
+
+        if cur <= be:
+            result.append((cur, be))
+
+    return result
 
 
 class DatabaseValidationError(ValueError):
@@ -799,18 +853,167 @@ class Network:
         self.save()
         return alloc
 
+    def _addr_from_int(self, value: int) -> Union[ipaddress.IPv4Address, ipaddress.IPv6Address]:
+        if self.cidr.version == 6:
+            return ipaddress.IPv6Address(value)
+        return ipaddress.IPv4Address(value)
+
+    @staticmethod
+    def _alloc_bounds(alloc: Allocation) -> Tuple[int, int]:
+        return (int(alloc.networks[0].network_address), int(alloc.networks[-1].broadcast_address))
+
+    def _containing_allocatable_reservation(
+        self,
+        start_int: int,
+        end_int: int,
+        reservations: Optional[Sequence[Reservation]] = None,
+        version: Optional[int] = None,
+    ) -> Optional[Reservation]:
+        target_ver = version if version is not None else self.cidr.version
+        pool_list = reservations if reservations is not None else self.effective_reservations
+        for res in pool_list:
+            if not res.allocatable or not res.networks:
+                continue
+            if res.networks[0].version != target_ver:
+                continue
+            res_start = int(res.networks[0].network_address)
+            res_end = int(res.networks[-1].broadcast_address)
+            if res_start <= start_int and end_int <= res_end:
+                return res
+        return None
+
+    def _format_merged_cidr(
+        self,
+        start_int: int,
+        end_int: int,
+        source_cidrs: Sequence[Optional[str]],
+    ) -> str:
+        start_ip = self._addr_from_int(start_int)
+        end_ip = self._addr_from_int(end_int)
+        if start_int == end_int:
+            return str(start_ip)
+
+        non_empty = [str(c).strip() for c in source_cidrs if c]
+        if non_empty and all("/" in c for c in non_empty):
+            summarized = list(ipaddress.summarize_address_range(start_ip, end_ip))
+            if len(summarized) == 1:
+                return str(summarized[0])
+
+        return f"{start_ip}-{end_ip}"
+
+    def compact_allocations(self, dry_run: bool = False, save: bool = True) -> List[dict]:
+        """
+        Compact contiguous CIDR/range allocations that share the same comment
+        within the same allocatable reservation.
+        Single-IP host allocations (`ip:` + `hostname:`) are never merged.
+        """
+        if len(self.allocations) < 2:
+            return []
+
+        eff_reservations = self.effective_reservations
+        sorted_allocs = sorted(
+            self.allocations,
+            key=lambda a: (a.networks[0].version, int(a.networks[0].network_address)),
+        )
+
+        compacted: List[Allocation] = []
+        merges: List[dict] = []
+
+        run_allocs: List[Allocation] = []
+        run_start = 0
+        run_end = 0
+        run_res: Optional[Reservation] = None
+
+        def flush_run():
+            nonlocal run_allocs, run_start, run_end, run_res
+            if not run_allocs:
+                return
+            if len(run_allocs) == 1:
+                compacted.append(run_allocs[0])
+            else:
+                comment_val = run_allocs[0].comment
+                merged_cidr = self._format_merged_cidr(
+                    run_start,
+                    run_end,
+                    [a.cidr for a in run_allocs],
+                )
+                hostnames = {a.hostname for a in run_allocs}
+                merged_host = run_allocs[0].hostname if len(hostnames) == 1 else None
+                compacted.append(
+                    Allocation(
+                        cidr=merged_cidr,
+                        hostname=merged_host,
+                        comment=comment_val,
+                    )
+                )
+                merges.append(
+                    {
+                        "comment": comment_val,
+                        "merged_from": [str(a.cidr) for a in run_allocs],
+                        "merged_into": merged_cidr,
+                        "reservation_id": run_res.id if run_res else None,
+                        "removed_count": len(run_allocs) - 1,
+                    }
+                )
+            run_allocs = []
+            run_res = None
+
+        for alloc in sorted_allocs:
+            if alloc.ip is not None or not alloc.cidr:
+                flush_run()
+                compacted.append(alloc)
+                continue
+
+            a_ver = alloc.networks[0].version
+            a_start, a_end = self._alloc_bounds(alloc)
+            a_res = self._containing_allocatable_reservation(
+                a_start,
+                a_end,
+                reservations=eff_reservations,
+                version=a_ver,
+            )
+
+            if (
+                run_allocs
+                and run_res is not None
+                and a_res is run_res
+                and bool(alloc.comment)
+                and alloc.comment == run_allocs[0].comment
+                and a_ver == run_allocs[0].networks[0].version
+                and run_end + 1 == a_start
+            ):
+                run_allocs.append(alloc)
+                run_end = a_end
+            else:
+                flush_run()
+                run_allocs = [alloc]
+                run_start = a_start
+                run_end = a_end
+                run_res = a_res
+
+        flush_run()
+
+        if merges and not dry_run:
+            previous_allocations = list(self.allocations)
+            self.allocations = compacted
+            try:
+                self.validate()
+                if save:
+                    self.save()
+            except Exception:
+                self.allocations = previous_allocations
+                raise
+
+        return merges
+
     def find_or_allocate_range(
         self, comment: str, count: int, reservation_id: Optional[str] = None
     ) -> List[Allocation]:
-        existing = [a for a in self.allocations if a.comment == comment]
+        if count < 0:
+            raise ValueError(f"Requested count must be non-negative, got {count}")
 
-        current_count = 0
-        for a in existing:
-            for net in a.networks:
-                if net.prefixlen == net.max_prefixlen:
-                    current_count += 1
-                else:
-                    current_count += net.num_addresses
+        existing = [a for a in self.allocations if a.comment == comment]
+        current_count = sum(net.num_addresses for a in existing for net in a.networks)
 
         if current_count == count:
             return existing
@@ -830,118 +1033,242 @@ class Network:
         else:
             target_reservations = [r for r in eff_reservations if r.allocatable]
 
-        single_allocated_ips = {alloc.ip for alloc in self.allocations if alloc.ip}
-        subnet_alloc_nets = [net for alloc in self.allocations if alloc.cidr for net in alloc.networks]
+        excluded_raw: List[Tuple[int, int]] = []
+        for alloc in self.allocations:
+            if alloc.networks and alloc.networks[0].version == self.cidr.version:
+                excluded_raw.append(self._alloc_bounds(alloc))
+        for res in eff_reservations:
+            if not res.allocatable:
+                for net in res.networks:
+                    if net.version == self.cidr.version:
+                        excluded_raw.append((int(net.network_address), int(net.broadcast_address)))
+        excluded_intervals = _merge_int_intervals(excluded_raw)
 
-        def is_ip_free(ip):
-            if ip in single_allocated_ips:
-                return False
-            for net in subnet_alloc_nets:
-                if ip in net:
-                    return False
-            if any(not r.allocatable and r.contains_ip(ip) for r in eff_reservations):
-                return False
-            return True
+        res_order = {id(res): idx for idx, res in enumerate(target_reservations)}
+        free_list: List[dict] = []
+        for res in target_reservations:
+            res_base = [
+                (int(net.network_address), int(net.broadcast_address))
+                for net in res.networks
+                if net.version == self.cidr.version
+            ]
+            for fs, fe in _subtract_int_intervals(res_base, excluded_intervals):
+                free_list.append({"start": fs, "end": fe, "res": res})
 
-        existing_ips = []
-        for a in existing:
-            if a.ip:
-                existing_ips.append(a.ip)
-            elif a.cidr:
-                for net in a.networks:
-                    if net.num_addresses <= 256:
-                        for ip in net:
-                            existing_ips.append(ip)
-                    else:
-                        existing_ips.append(net.network_address)
-                        existing_ips.append(net.broadcast_address)
+        total_free = sum(f["end"] - f["start"] + 1 for f in free_list)
+        if total_free < needed:
+            raise ValueError(
+                f"Not enough free IPs. Requested {count}, could only allocate {total_free} in reservations."
+            )
 
-        existing_ips.sort()
-        allocated_new_ips = []
+        def consume_free(f_item: dict, take_start: int, take_end: int):
+            if take_start == f_item["start"] and take_end == f_item["end"]:
+                free_list.remove(f_item)
+            elif take_start == f_item["start"]:
+                f_item["start"] = take_end + 1
+            elif take_end == f_item["end"]:
+                f_item["end"] = take_start - 1
+            else:
+                idx = free_list.index(f_item)
+                right_remainder = {"start": take_end + 1, "end": f_item["end"], "res": f_item["res"]}
+                f_item["end"] = take_start - 1
+                free_list.insert(idx + 1, right_remainder)
 
-        if existing_ips:
-            next_ip = existing_ips[-1] + 1
-            while needed > 0 and is_ip_free(next_ip) and any(r.contains_ip(next_ip) for r in target_reservations):
-                allocated_new_ips.append(next_ip)
-                needed -= 1
-                next_ip += 1
+        def find_right_free(w_item: dict) -> Optional[dict]:
+            target_start = w_item["end"] + 1
+            for f_item in free_list:
+                if f_item["res"] is w_item["res"] and f_item["start"] == target_start:
+                    return f_item
+            return None
 
-        if needed > 0:
-            # Search target reservations for a contiguous block of size `needed`
-            current_block = []
-            best_block = []
-            for res in target_reservations:
-                for ip in res.iter_ips():
-                    if ip in allocated_new_ips:
-                        current_block = []
-                        continue
-                    if is_ip_free(ip):
-                        if not current_block or int(ip) == int(current_block[-1]) + 1:
-                            current_block.append(ip)
-                        else:
-                            if len(current_block) > len(best_block):
-                                best_block = current_block
-                            current_block = [ip]
-                        if len(current_block) == needed:
-                            best_block = current_block
-                            break
-                    else:
-                        if len(current_block) > len(best_block):
-                            best_block = current_block
-                        current_block = []
-                if len(best_block) >= needed:
-                    break
+        def find_left_free(w_item: dict) -> Optional[dict]:
+            target_end = w_item["start"] - 1
+            for f_item in free_list:
+                if f_item["res"] is w_item["res"] and f_item["end"] == target_end:
+                    return f_item
+            return None
 
-            if len(best_block) >= needed:
-                allocated_new_ips.extend(best_block[:needed])
+        target_existing_allocs: List[Allocation] = []
+        working: List[dict] = []
+        for alloc in existing:
+            if alloc.ip is not None or not alloc.cidr:
+                continue
+            if alloc.networks[0].version != self.cidr.version:
+                continue
+            a_start, a_end = self._alloc_bounds(alloc)
+            a_res = self._containing_allocatable_reservation(a_start, a_end, reservations=target_reservations)
+            if a_res is not None:
+                target_existing_allocs.append(alloc)
+                working.append(
+                    {
+                        "start": a_start,
+                        "end": a_end,
+                        "res": a_res,
+                        "sources": [alloc],
+                        "modified": False,
+                    }
+                )
+
+        working.sort(key=lambda w: (res_order[id(w["res"])], w["start"]))
+
+        # 1. Fill bridge gaps between two existing ranges of the same comment when gap <= needed
+        while needed > 0 and len(working) > 1:
+            best_bridge = None
+            for i in range(len(working) - 1):
+                w1 = working[i]
+                w2 = working[i + 1]
+                if w1["res"] is not w2["res"]:
+                    continue
+                f_right = find_right_free(w1)
+                if f_right is not None and f_right["end"] + 1 == w2["start"]:
+                    gap_len = f_right["end"] - f_right["start"] + 1
+                    if gap_len <= needed:
+                        if best_bridge is None or gap_len < best_bridge[0]:
+                            best_bridge = (gap_len, i, f_right)
+            if best_bridge is None:
+                break
+            gap_len, idx, f_bridge = best_bridge
+            consume_free(f_bridge, f_bridge["start"], f_bridge["end"])
+            w1 = working[idx]
+            w2 = working[idx + 1]
+            w1["end"] = w2["end"]
+            w1["sources"].extend(w2["sources"])
+            w1["modified"] = True
+            working.pop(idx + 1)
+            needed -= gap_len
+
+        # 2. Single existing range full fit (prefer upward, then downward, then combined around range)
+        if needed > 0 and working:
+            upward_candidates = []
+            downward_candidates = []
+            combined_candidates = []
+            for idx, w_item in enumerate(working):
+                f_right = find_right_free(w_item)
+                f_left = find_left_free(w_item)
+                r_len = (f_right["end"] - f_right["start"] + 1) if f_right else 0
+                l_len = (f_left["end"] - f_left["start"] + 1) if f_left else 0
+                if r_len >= needed:
+                    upward_candidates.append((r_len, idx, w_item, f_right))
+                if l_len >= needed:
+                    downward_candidates.append((l_len, idx, w_item, f_left))
+                if r_len > 0 and l_len > 0 and (r_len + l_len) >= needed:
+                    combined_candidates.append((r_len + l_len, idx, w_item, f_right, f_left, r_len))
+
+            if upward_candidates:
+                upward_candidates.sort(key=lambda c: (c[0], c[1]))
+                _, _, w_item, f_right = upward_candidates[0]
+                take_s = f_right["start"]
+                take_e = take_s + needed - 1
+                consume_free(f_right, take_s, take_e)
+                w_item["end"] = take_e
+                w_item["modified"] = True
                 needed = 0
-            elif best_block:
-                allocated_new_ips.extend(best_block)
-                needed -= len(best_block)
+            elif downward_candidates:
+                downward_candidates.sort(key=lambda c: (c[0], c[1]))
+                _, _, w_item, f_left = downward_candidates[0]
+                take_e = f_left["end"]
+                take_s = take_e - needed + 1
+                consume_free(f_left, take_s, take_e)
+                w_item["start"] = take_s
+                w_item["modified"] = True
+                needed = 0
+            elif combined_candidates:
+                combined_candidates.sort(key=lambda c: (c[0], c[1]))
+                _, _, w_item, f_right, f_left, r_len = combined_candidates[0]
+                consume_free(f_right, f_right["start"], f_right["end"])
+                w_item["end"] = f_right["end"]
+                rem = needed - r_len
+                take_s = f_left["end"] - rem + 1
+                consume_free(f_left, take_s, f_left["end"])
+                w_item["start"] = take_s
+                w_item["modified"] = True
+                needed = 0
 
-        if needed > 0:
-            # Collect remaining free IPs across reservations
-            for res in target_reservations:
-                for ip in res.iter_ips():
-                    if ip not in allocated_new_ips and is_ip_free(ip):
-                        allocated_new_ips.append(ip)
-                        needed -= 1
-                        if needed == 0:
-                            break
+        # 3. Option A: consume partial adjacent free pockets around existing ranges before opening new blocks
+        if needed > 0 and working:
+            for w_item in working:
                 if needed == 0:
                     break
+                f_right = find_right_free(w_item)
+                if f_right is not None:
+                    avail = f_right["end"] - f_right["start"] + 1
+                    take = min(needed, avail)
+                    take_s = f_right["start"]
+                    take_e = take_s + take - 1
+                    consume_free(f_right, take_s, take_e)
+                    w_item["end"] = take_e
+                    w_item["modified"] = True
+                    needed -= take
 
+                if needed == 0:
+                    break
+                f_left = find_left_free(w_item)
+                if f_left is not None:
+                    avail = f_left["end"] - f_left["start"] + 1
+                    take = min(needed, avail)
+                    take_e = f_left["end"]
+                    take_s = take_e - take + 1
+                    consume_free(f_left, take_s, take_e)
+                    w_item["start"] = take_s
+                    w_item["modified"] = True
+                    needed -= take
+
+        # 4. Allocate any remaining needed IPs from standalone free intervals
+        new_standalone: List[Tuple[int, int]] = []
         if needed > 0:
-            raise ValueError(
-                f"Not enough free IPs. Requested {count}, could only allocate {len(allocated_new_ips)} in reservations."
-            )
-        if allocated_new_ips:
-            allocated_new_ips.sort()
-            ranges = []
-            start = allocated_new_ips[0]
-            prev = start
-            for ip in allocated_new_ips[1:]:
-                if int(ip) == int(prev) + 1:
-                    prev = ip
-                else:
-                    ranges.append((start, prev))
-                    start = ip
-                    prev = ip
-            ranges.append((start, prev))
+            single_fit = next((f for f in free_list if (f["end"] - f["start"] + 1) >= needed), None)
+            if single_fit is not None:
+                take_s = single_fit["start"]
+                take_e = take_s + needed - 1
+                consume_free(single_fit, take_s, take_e)
+                new_standalone.append((take_s, take_e))
+                needed = 0
+            else:
+                while needed > 0 and free_list:
+                    largest = max(free_list, key=lambda f: f["end"] - f["start"] + 1)
+                    avail = largest["end"] - largest["start"] + 1
+                    take = min(needed, avail)
+                    take_s = largest["start"]
+                    take_e = take_s + take - 1
+                    consume_free(largest, take_s, take_e)
+                    new_standalone.append((take_s, take_e))
+                    needed -= take
 
-            new_allocs = []
-            for s, e in ranges:
-                if s == e:
-                    new_allocs.append(Allocation(cidr=str(s), comment=comment))
-                else:
-                    new_allocs.append(Allocation(cidr=f"{s}-{e}", comment=comment))
+        rebuilt_target_allocs: List[Allocation] = []
+        for w_item in working:
+            if not w_item["modified"]:
+                rebuilt_target_allocs.extend(w_item["sources"])
+            else:
+                merged_cidr = self._format_merged_cidr(
+                    w_item["start"],
+                    w_item["end"],
+                    [a.cidr for a in w_item["sources"]],
+                )
+                hostnames = {a.hostname for a in w_item["sources"]}
+                merged_host = w_item["sources"][0].hostname if len(hostnames) == 1 else None
+                rebuilt_target_allocs.append(Allocation(cidr=merged_cidr, hostname=merged_host, comment=comment))
 
-            self.allocations.extend(new_allocs)
-            existing.extend(new_allocs)
+        for s_int, e_int in sorted(new_standalone):
+            s_ip = self._addr_from_int(s_int)
+            e_ip = self._addr_from_int(e_int)
+            cidr_str = str(s_ip) if s_int == e_int else f"{s_ip}-{e_ip}"
+            rebuilt_target_allocs.append(Allocation(cidr=cidr_str, comment=comment))
+
+        replaced_ids = {id(a) for a in target_existing_allocs}
+        remaining_allocs = [a for a in self.allocations if id(a) not in replaced_ids]
+        previous_allocations = list(self.allocations)
+        self.allocations = sorted(
+            remaining_allocs + rebuilt_target_allocs,
+            key=lambda a: (a.networks[0].version, int(a.networks[0].network_address)),
+        )
+        try:
             self.validate()
             self.save()
+        except Exception:
+            self.allocations = previous_allocations
+            raise
 
-        return existing
+        return [a for a in self.allocations if a.comment == comment]
 
     def delete_allocations(
         self,

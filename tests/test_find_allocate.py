@@ -39,12 +39,11 @@ class TestFindOrAllocate(unittest.TestCase):
         allocs = self.network.find_or_allocate_range("db-nodes", 2)
         self.assertEqual(allocs[0].cidr, "10.0.0.10-10.0.0.11")
 
-        # Expand the range
+        # Expand the range in-place instead of appending a second adjacent fragment
         allocs2 = self.network.find_or_allocate_range("db-nodes", 4)
-        # Should now return list of length 2 or 1 if merged (our code doesn't merge existing, it appends)
-        self.assertEqual(len(allocs2), 2)
-        self.assertEqual(allocs2[0].cidr, "10.0.0.10-10.0.0.11")
-        self.assertEqual(allocs2[1].cidr, "10.0.0.12-10.0.0.13")
+        self.assertEqual(len(allocs2), 1)
+        self.assertEqual(allocs2[0].cidr, "10.0.0.10-10.0.0.13")
+        self.assertEqual(len(self.network.allocations), 1)
 
     def test_find_or_allocate_range_too_many(self):
         self.network.find_or_allocate_range("nodes", 3)
@@ -282,6 +281,337 @@ class TestFindOrAllocate(unittest.TestCase):
             self.assertEqual(net.reservations[1].allocatable, True)
         finally:
             shutil.rmtree(test_dir)
+
+    def test_find_or_allocate_range_extends_non_highest_existing_range_upward(self):
+        """Regression test for c24fd4f: when highest range is blocked, extend another existing range in-place."""
+        from src.net_mgmt.core import Allocation
+
+        net = Network(name="egress_net", cidr="10.177.20.0/22")
+        net.add_reservation(id="vips", cidr="10.177.20.10-10.177.20.12", comment="VIPs", allocatable=True)
+        net.add_reservation(
+            id="egress-services",
+            cidr="10.177.22.0-10.177.23.254",
+            comment="Egress",
+            allocatable=True,
+        )
+        net.allocations.extend(
+            [
+                Allocation(cidr="10.177.22.0-10.177.22.9", comment="cluster-egress"),
+                Allocation(cidr="10.177.23.225-10.177.23.243", hostname="legacy-auto-1", comment="cluster-egress"),
+                Allocation(ip="10.177.23.244", hostname="cluster-egress-monitoring"),
+            ]
+        )
+
+        # Request +1 IP (29 -> 30): should extend 10.177.22.0-9 -> 10.177.22.0-10 in egress-services,
+        # NOT spill into vips (10.177.20.10) or append a separate entry!
+        allocs = net.find_or_allocate_range("cluster-egress", 30)
+        self.assertEqual([a.cidr for a in allocs], ["10.177.22.0-10.177.22.10", "10.177.23.225-10.177.23.243"])
+
+        # Request +9 more IPs (30 -> 39): continues extending in-place to 10.177.22.0-19
+        allocs2 = net.find_or_allocate_range("cluster-egress", 39)
+        self.assertEqual([a.cidr for a in allocs2], ["10.177.22.0-10.177.22.19", "10.177.23.225-10.177.23.243"])
+        net.validate()
+
+    def test_find_or_allocate_range_extends_downward_when_blocked_above(self):
+        """When an existing range at top of pool is blocked above, grow downward instead of fragmenting."""
+        from src.net_mgmt.core import Allocation
+
+        net = Network(name="top_down", cidr="162.23.123.0/25")
+        net.add_reservation(
+            id="egress-services",
+            cidr="162.23.123.64-162.23.123.126",
+            comment="Egress",
+            allocatable=True,
+        )
+        net.allocations.extend(
+            [
+                Allocation(cidr="162.23.123.64-162.23.123.71", comment="metallb"),
+                Allocation(cidr="162.23.123.122-162.23.123.125", hostname="legacy-auto", comment="simple-egress"),
+                Allocation(ip="162.23.123.126", hostname="monitoring-egress"),
+            ]
+        )
+
+        allocs = net.find_or_allocate_range("simple-egress", 8)
+        self.assertEqual(len(allocs), 1)
+        self.assertEqual(allocs[0].cidr, "162.23.123.118-162.23.123.125")
+        self.assertEqual(allocs[0].hostname, "legacy-auto")
+        net.validate()
+
+    def test_find_or_allocate_range_option_a_partial_pockets_and_bridge_coalesce(self):
+        """Option A fills bridge gaps and adjacent pockets around existing ranges before opening new blocks."""
+        from src.net_mgmt.core import Allocation
+
+        net = Network(name="pockets", cidr="10.0.0.0/24")
+        net.add_reservation(id="pool1", cidr="10.0.0.10-10.0.0.20", comment="Pool 1", allocatable=True)
+        net.add_reservation(id="pool2", cidr="10.0.0.30-10.0.0.40", comment="Pool 2", allocatable=True)
+
+        # Two ranges with a 2-IP bridge gap (.13-.14) between them, 1 free IP below (.10), 1 free IP above (.17),
+        # and .18-.20 occupied by another service.
+        net.allocations.extend(
+            [
+                Allocation(cidr="10.0.0.11-10.0.0.12", comment="svc"),
+                Allocation(cidr="10.0.0.15-10.0.0.16", comment="svc"),
+                Allocation(cidr="10.0.0.18-10.0.0.20", comment="other"),
+            ]
+        )
+
+        # Request 6 total IPs (+2): fills bridge gap .13-.14 and coalesces both ranges into 10.0.0.11-10.0.0.16!
+        allocs = net.find_or_allocate_range("svc", 6)
+        self.assertEqual([a.cidr for a in allocs], ["10.0.0.11-10.0.0.16"])
+
+        # Request 10 total IPs (+4): consumes .17 (right pocket, 1 IP) + .10 (left pocket, 1 IP) -> 10.0.0.10-10.0.0.17,
+        # and allocates remaining 2 IPs from pool2 -> 10.0.0.30-10.0.0.31!
+        allocs2 = net.find_or_allocate_range("svc", 10)
+        self.assertEqual([a.cidr for a in allocs2], ["10.0.0.10-10.0.0.17", "10.0.0.30-10.0.0.31"])
+        net.validate()
+
+    def test_ipv6_large_pool_low_address_and_extension(self):
+        """Ensure IPv6 /64 interval math scales instantly and handles low integer offsets without IPv4 coercion."""
+        net = Network(name="v6_low", cidr="::/64", reserve_gateway=False, reserve_internal=False)
+        net.add_reservation(id="pool", cidr="::10-::ffff:ffff:ffff", comment="Huge v6 pool", allocatable=True)
+
+        allocs1 = net.find_or_allocate_range("v6-egress", 4)
+        self.assertEqual([a.cidr for a in allocs1], ["::10-::13"])
+
+        allocs2 = net.find_or_allocate_range("v6-egress", 8)
+        self.assertEqual([a.cidr for a in allocs2], ["::10-::17"])
+        net.validate()
+
+    def test_compact_allocations_merges_feasible_and_respects_boundaries(self):
+        from src.net_mgmt.core import Allocation
+
+        net = Network(name="compact_net", cidr="10.177.20.0/22")
+        net.add_reservation(id="res_a", cidr="10.177.20.16-10.177.20.31", comment="Pool A", allocatable=True)
+        net.add_reservation(id="res_b", cidr="10.177.20.32-10.177.20.63", comment="Pool B", allocatable=True)
+        net.add_reservation(
+            id="egress",
+            cidr="10.177.22.0-10.177.23.254",
+            comment="Egress",
+            allocatable=True,
+        )
+
+        net.allocations.extend(
+            [
+                # 1. Adjacent across TWO SEPARATE reservations (res_a ends .31, res_b starts .32): MUST NOT merge!
+                Allocation(cidr="10.177.20.28-10.177.20.31", comment="cross-res"),
+                Allocation(cidr="10.177.20.32-10.177.20.35", comment="cross-res"),
+                # 2. Adjacent single-IP host allocations sharing a comment: MUST NOT merge!
+                Allocation(ip="10.177.20.40", hostname="vip-1", comment="shared-vip-comment"),
+                Allocation(ip="10.177.20.41", hostname="vip-2", comment="shared-vip-comment"),
+                # 3. Adjacent aligned /prefix subnets in res_b: SHOULD merge and preserve /prefix notation!
+                Allocation(cidr="10.177.20.48/29", comment="pod-subnet"),
+                Allocation(cidr="10.177.20.56/29", comment="pod-subnet"),
+                # 4. Adjacent ranges with None hostnames: SHOULD merge!
+                Allocation(cidr="10.177.22.0-10.177.22.9", comment="simple-egress"),
+                Allocation(cidr="10.177.22.10-10.177.22.19", comment="simple-egress"),
+                # 5. Adjacent ranges with mismatched legacy hostnames across /24: SHOULD merge & clear hostname!
+                Allocation(cidr="10.177.22.225-10.177.22.255", hostname="egress-auto-4", comment="simple-egress"),
+                Allocation(cidr="10.177.23.0-10.177.23.119", hostname="egress-auto-2", comment="simple-egress"),
+                # 6. Non-adjacent range with same comment: stays separate and keeps its hostname
+                Allocation(cidr="10.177.23.225-10.177.23.243", hostname="egress-auto-1", comment="simple-egress"),
+            ]
+        )
+
+        # Dry run reports 3 merge groups without mutating allocations
+        dry_merges = net.compact_allocations(dry_run=True)
+        self.assertEqual(len(dry_merges), 3)
+        self.assertEqual(len(net.allocations), 11)
+
+        # Real compact mutates and validates cleanly
+        merges = net.compact_allocations(save=False)
+        self.assertEqual(len(merges), 3)
+        self.assertEqual(len(net.allocations), 8)
+        net.validate()
+
+        by_cidr = {a.cidr: a for a in net.allocations if a.cidr}
+        self.assertIn("10.177.20.28-10.177.20.31", by_cidr)
+        self.assertIn("10.177.20.32-10.177.20.35", by_cidr)
+        self.assertIn("10.177.20.48/28", by_cidr)
+        self.assertIn("10.177.22.0-10.177.22.19", by_cidr)
+        self.assertIn("10.177.22.225-10.177.23.119", by_cidr)
+        self.assertIsNone(by_cidr["10.177.22.225-10.177.23.119"].hostname)
+        self.assertEqual(by_cidr["10.177.23.225-10.177.23.243"].hostname, "egress-auto-1")
+
+    def test_cli_compact_and_format_validate_compact_flags(self):
+        import shutil
+        import tempfile
+
+        from click.testing import CliRunner
+
+        from src.net_mgmt.cli import cli
+        from src.net_mgmt.loader import load_network_from_file
+
+        test_dir = tempfile.mkdtemp()
+        try:
+            networks_dir = os.path.join(test_dir, "networks")
+            os.makedirs(networks_dir)
+            net_file = os.path.join(networks_dir, "compact_cli.yaml")
+            initial_yaml = (
+                "cidr: 10.0.0.0/24\n"
+                "reservations:\n"
+                "  - id: egress\n"
+                "    cidr: 10.0.0.10-10.0.0.99\n"
+                "    comment: Egress pool\n"
+                "    allocatable: true\n"
+                "allocations:\n"
+                "  - cidr: 10.0.0.10-10.0.0.19 # Keep inline range comment\n"
+                "    hostname: legacy-1\n"
+                "    comment: app-egress\n"
+                "  - cidr: 10.0.0.20-10.0.0.29\n"
+                "    hostname: legacy-2\n"
+                "    comment: app-egress\n"
+                "  - cidr: 10.0.0.30-10.0.0.34\n"
+                "    comment: app-egress\n"
+            )
+            with open(net_file, "w", encoding="utf-8") as f:
+                f.write(initial_yaml)
+
+            runner = CliRunner()
+
+            # 1. Plain `format` does NOT compact unless --compact is passed
+            fmt_only = runner.invoke(cli, ["format", "--path", networks_dir])
+            self.assertEqual(fmt_only.exit_code, 0)
+            net_after_fmt = load_network_from_file(net_file)
+            self.assertEqual(len(net_after_fmt.allocations), 3)
+
+            # 2. `compact --dry-run` previews without modifying the file
+            dry_res = runner.invoke(cli, ["compact", "--dry-run", "--network", "compact_cli", "--path", networks_dir])
+            self.assertEqual(dry_res.exit_code, 0)
+            self.assertIn("[DRY-RUN] Network 'compact_cli': would compact 2 allocation(s)", dry_res.output)
+            self.assertIn(
+                "10.0.0.10-10.0.0.19 + 10.0.0.20-10.0.0.29 + 10.0.0.30-10.0.0.34 -> 10.0.0.10-10.0.0.34",
+                dry_res.output,
+            )
+            self.assertEqual(len(load_network_from_file(net_file).allocations), 3)
+
+            # 3. `compact` applies compaction and preserves inline YAML comment
+            comp_res = runner.invoke(cli, ["compact", "--path", networks_dir])
+            self.assertEqual(comp_res.exit_code, 0)
+            self.assertIn("Compacted 2 allocation(s) across 1 network(s).", comp_res.output)
+            compacted_net = load_network_from_file(net_file)
+            self.assertEqual(len(compacted_net.allocations), 1)
+            self.assertEqual(compacted_net.allocations[0].cidr, "10.0.0.10-10.0.0.34")
+            self.assertIsNone(compacted_net.allocations[0].hostname)
+            with open(net_file, "r", encoding="utf-8") as f:
+                saved_text = f.read()
+            self.assertIn("# Keep inline range comment", saved_text)
+
+            # 4. Also verify `validate --format --compact` and `format --compact`
+            with open(net_file, "w", encoding="utf-8") as f:
+                f.write(initial_yaml)
+            val_comp = runner.invoke(cli, ["validate", "--format", "--compact", "--path", networks_dir])
+            self.assertEqual(val_comp.exit_code, 0)
+            self.assertIn("Compacted 2 allocation(s) across 1 network(s).", val_comp.output)
+            self.assertEqual(len(load_network_from_file(net_file).allocations), 1)
+
+            with open(net_file, "w", encoding="utf-8") as f:
+                f.write(initial_yaml)
+            fmt_comp = runner.invoke(cli, ["format", "--compact", "--path", networks_dir])
+            self.assertEqual(fmt_comp.exit_code, 0)
+            self.assertIn("Compacted 2 allocation(s) across 1 network(s).", fmt_comp.output)
+            self.assertEqual(len(load_network_from_file(net_file).allocations), 1)
+        finally:
+            shutil.rmtree(test_dir)
+
+    def test_compact_preserves_between_item_section_comments_and_format_idempotency(self):
+        import shutil
+        import tempfile
+
+        from click.testing import CliRunner
+
+        from src.net_mgmt.cli import cli
+
+        test_dir = tempfile.mkdtemp()
+        try:
+            networks_dir = os.path.join(test_dir, "networks")
+            os.makedirs(networks_dir)
+            net_file = os.path.join(networks_dir, "section_comments.yaml")
+            with open(net_file, "w", encoding="utf-8") as f:
+                f.write(
+                    "cidr: 10.0.0.0/24\n"
+                    "reservations:\n"
+                    "  - id: egress\n"
+                    "    cidr: 10.0.0.10-10.0.0.99\n"
+                    "    comment: Egress pool\n"
+                    "    allocatable: true\n"
+                    "allocations:\n"
+                    "  - cidr: 10.0.0.10-10.0.0.19 # first block\n"
+                    "    comment: app-egress\n"
+                    "  - cidr: 10.0.0.20-10.0.0.29 # second block\n"
+                    "    comment: app-egress\n"
+                    "  # --- MetalLB VIP pools ---\n"
+                    "  - cidr: 10.0.0.50-10.0.0.59\n"
+                    "    comment: metallb-pool\n"
+                )
+
+            runner = CliRunner()
+            res = runner.invoke(cli, ["compact", "--path", networks_dir])
+            self.assertEqual(res.exit_code, 0)
+
+            with open(net_file, "r", encoding="utf-8") as f:
+                saved = f.read()
+            self.assertIn("# --- MetalLB VIP pools ---", saved)
+            self.assertIn("# first block ; second block", saved)
+
+            fmt_res = runner.invoke(cli, ["format", "--path", networks_dir])
+            self.assertEqual(fmt_res.exit_code, 0)
+            self.assertIn("Formatted: 0 file(s)", fmt_res.output)
+        finally:
+            shutil.rmtree(test_dir)
+
+    def test_combined_left_and_right_single_range_extension_and_system_res_boundary(self):
+        """Test Step 2 combined (left + right) single-range fit and embedded sys-internal boundary."""
+        from src.net_mgmt.core import Allocation, Reservation
+
+        # Subnet-wide allocatable reservation: .0 (sys-network), .1 (sys-gateway), .2-.6 (sys-internal)
+        net = Network(
+            name="combined_net",
+            cidr="10.0.0.0/24",
+            reservations=[Reservation(id="all", cidr="10.0.0.0/24", comment="All", allocatable=True)],
+        )
+        # .7-.8 (2 IPs) free on left (stopped at .6 by sys-internal!), .9-.10 existing, .11-.12 (2 IPs) free on right,
+        # .13-.15 occupied by other, .16-.254 free.
+        net.allocations.extend(
+            [
+                Allocation(cidr="10.0.0.9-10.0.0.10", comment="svc"),
+                Allocation(cidr="10.0.0.13-10.0.0.15", comment="other"),
+            ]
+        )
+
+        # Request 5 total IPs (+3): neither right (2) nor left (2) suffices alone, combined (4 >= 3) fits in 1 range!
+        allocs = net.find_or_allocate_range("svc", 5)
+        self.assertEqual([a.cidr for a in allocs], ["10.0.0.8-10.0.0.12"])
+
+        # Request 6 total IPs (+1): grows downward to .7 and stops cleanly before sys-internal (.2-.6)
+        allocs2 = net.find_or_allocate_range("svc", 6)
+        self.assertEqual([a.cidr for a in allocs2], ["10.0.0.7-10.0.0.12"])
+        net.validate()
+
+    def test_negative_count_and_rollback_on_validation_or_save_failure(self):
+        from src.net_mgmt.core import Allocation, Reservation
+
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            self.network.find_or_allocate_range("bad", -1)
+
+        # Aggregate network cannot hold allocations -> validate() fails after allocation attempt; must roll back!
+        agg_net = Network(
+            name="agg_rollback",
+            cidr="10.0.0.0/24",
+            aggregate=True,
+            reservations=[Reservation(id="p", cidr="10.0.0.10-10.0.0.20", comment="p", allocatable=True)],
+        )
+        with self.assertRaises(ValueError):
+            agg_net.find_or_allocate_range("fail-svc", 2)
+        self.assertEqual(agg_net.allocations, [])
+
+        # Compact rollback when validate() fails on aggregate network
+        agg_net.allocations = [
+            Allocation(cidr="10.0.0.10-10.0.0.11", comment="c"),
+            Allocation(cidr="10.0.0.12-10.0.0.13", comment="c"),
+        ]
+        with self.assertRaises(ValueError):
+            agg_net.compact_allocations(save=False)
+        self.assertEqual([a.cidr for a in agg_net.allocations], ["10.0.0.10-10.0.0.11", "10.0.0.12-10.0.0.13"])
 
 
 if __name__ == "__main__":

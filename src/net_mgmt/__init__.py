@@ -1,3 +1,4 @@
+from .core import Allocation as Allocation
 from .core import Network as Network
 from .core import Reservation as Reservation
 from .core import find_network_for_ip as find_network_for_ip

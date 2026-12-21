@@ -7,8 +7,74 @@ from typing import List
 import yaml
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.error import CommentMark
+from ruamel.yaml.tokens import CommentToken
 
 from .core import Allocation, DatabaseValidationError, Network, Reservation
+
+
+def _merge_absorbed_alloc_comments(target_item, other_items: list, keep_hostname: bool):
+    """Preserve ruamel.yaml inline and trailing block/section comments from absorbed allocation maps."""
+
+    def _extract_lines(token):
+        if token is None:
+            return [], []
+        inline_parts = []
+        block_parts = []
+        for idx, raw in enumerate(token.value.splitlines()):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            if idx == 0 and not token.value.startswith("\n") and getattr(token.start_mark, "column", 99) > 4:
+                inline_parts.append(stripped)
+            else:
+                block_parts.append(raw if raw.startswith(" ") else f"  {stripped}")
+        return inline_parts, block_parts
+
+    def _append_to_key(item_map, key_name: str, extra_inline: list, extra_blocks: list):
+        if not extra_inline and not extra_blocks:
+            return
+        if not hasattr(item_map, "ca") or item_map.ca is None:
+            return
+        ca_entry = item_map.ca.items.get(key_name)
+        cur_tok = ca_entry[2] if ca_entry else None
+        cur_inline, cur_blocks = _extract_lines(cur_tok)
+        for part in extra_inline:
+            if part not in cur_inline:
+                cur_inline.append(part)
+        cur_blocks.extend(extra_blocks)
+        pieces = []
+        if cur_inline:
+            merged_inline = " ; ".join([cur_inline[0]] + [c.lstrip("#").strip() for c in cur_inline[1:]])
+            pieces.append(merged_inline + "\n")
+        if cur_blocks:
+            if not pieces:
+                pieces.append("\n")
+            pieces.append("\n".join(cur_blocks) + "\n")
+        start_col = 20 if cur_inline else 2
+        tok = CommentToken("".join(pieces), CommentMark(start_col), None)
+        if ca_entry is None:
+            item_map.ca.items[key_name] = [None, None, tok, None]
+        else:
+            ca_entry[2] = tok
+
+    if not keep_hostname and hasattr(target_item, "ca") and target_item.ca and "hostname" in target_item.ca.items:
+        h_entry = target_item.ca.items.get("hostname")
+        _, h_blocks = _extract_lines(h_entry[2] if h_entry else None)
+        if h_blocks:
+            _append_to_key(target_item, "comment", [], h_blocks)
+
+    for other in other_items:
+        if not hasattr(other, "ca") or not other.ca:
+            continue
+        for k, entry in list(other.ca.items.items()):
+            if not entry or entry[2] is None:
+                continue
+            inl, blk = _extract_lines(entry[2])
+            dest_key = k if (k in ("cidr", "comment") or (k == "hostname" and keep_hostname)) else "comment"
+            if k == "hostname" and not keep_hostname:
+                inl = []
+            _append_to_key(target_item, dest_key, inl, blk)
 
 
 def load_network_from_file(file_path: str) -> Network:
@@ -623,20 +689,67 @@ def save_network_to_file(network: Network):
                                 pass
                     return (2, 0, 0)
 
+                def parse_item_bounds(raw_cidr_str: str):
+                    s = raw_cidr_str.strip()
+                    if not s:
+                        return None
+                    try:
+                        if "-" in s:
+                            p1, p2 = map(str.strip, s.split("-", 1))
+                            ip1 = ipaddress.ip_address(p1)
+                            ip2 = ipaddress.ip_address(p2)
+                            return (ip1.version, int(ip1), int(ip2))
+                        net_obj = ipaddress.ip_network(s, strict=False)
+                        return (net_obj.version, int(net_obj.network_address), int(net_obj.broadcast_address))
+                    except ValueError:
+                        return None
+
                 sorted_allocs = sorted(network.allocations, key=sort_key)
-                alloc_list = CommentedSeq()
+                matched_alloc_items = [None] * len(sorted_allocs)
                 used_alloc_indices = set()
-                for alloc in sorted_allocs:
-                    alloc_key = str(alloc.ip) if alloc.ip else str(alloc.cidr)
-                    alloc_data = None
+
+                # First pass: exact match on ip or cidr string
+                for idx, alloc in enumerate(sorted_allocs):
+                    alloc_key = (str(alloc.ip) if alloc.ip else str(alloc.cidr)).strip()
                     for i, item in enumerate(existing_alloc_items):
                         if i not in used_alloc_indices:
                             k = str(item.get("ip") or item.get("cidr", "")).strip()
-                            if k == alloc_key.strip():
-                                alloc_data = item
+                            if k == alloc_key:
+                                matched_alloc_items[idx] = item
                                 used_alloc_indices.add(i)
                                 break
 
+                # Second pass: match resized/compacted cidr ranges absorbing prior same-comment items
+                for idx, alloc in enumerate(sorted_allocs):
+                    if matched_alloc_items[idx] is not None or not alloc.cidr:
+                        continue
+                    a_ver = alloc.networks[0].version
+                    a_start = int(alloc.networks[0].network_address)
+                    a_end = int(alloc.networks[-1].broadcast_address)
+                    a_comment = (alloc.comment or "").strip()
+                    absorbed = []
+                    for i, item in enumerate(existing_alloc_items):
+                        if i in used_alloc_indices or "cidr" not in item:
+                            continue
+                        if str(item.get("comment") or "").strip() != a_comment:
+                            continue
+                        bounds = parse_item_bounds(str(item.get("cidr") or ""))
+                        if bounds and bounds[0] == a_ver and a_start <= bounds[1] and bounds[2] <= a_end:
+                            absorbed.append(i)
+                    if absorbed:
+                        primary_item = existing_alloc_items[absorbed[0]]
+                        extra_items = [existing_alloc_items[i] for i in absorbed[1:]]
+                        _merge_absorbed_alloc_comments(
+                            primary_item,
+                            extra_items,
+                            keep_hostname=bool(alloc.hostname),
+                        )
+                        matched_alloc_items[idx] = primary_item
+                        used_alloc_indices.update(absorbed)
+
+                alloc_list = CommentedSeq()
+                for idx, alloc in enumerate(sorted_allocs):
+                    alloc_data = matched_alloc_items[idx]
                     if alloc_data is None:
                         alloc_data = CommentedMap()
 
